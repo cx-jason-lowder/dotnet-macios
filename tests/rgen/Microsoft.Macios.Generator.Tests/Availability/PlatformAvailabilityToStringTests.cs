@@ -26,16 +26,16 @@ public class PlatformAvailabilityToStringTests {
 
 			builder.Clear ();
 			builder.AddUnsupportedVersion (new Version (16, 0), null);
-			yield return [builder.ToImmutable (), "{ Platform: 'iOS', Supported: '', Unsupported: ['16.0': 'null'], Obsoleted: [] }"];
+			yield return [builder.ToImmutable (), "{ Platform: 'iOS', Supported: '0.0', Unsupported: ['16.0': 'null'], Obsoleted: [] }"];
 
 			builder.Clear ();
 			builder.AddUnsupportedVersion (new Version (16, 0), "Not supported.");
-			yield return [builder.ToImmutable (), "{ Platform: 'iOS', Supported: '', Unsupported: ['16.0': 'Not supported.'], Obsoleted: [] }"];
+			yield return [builder.ToImmutable (), "{ Platform: 'iOS', Supported: '0.0', Unsupported: ['16.0': 'Not supported.'], Obsoleted: [] }"];
 
 			builder.Clear ();
 			builder.AddUnsupportedVersion (new Version (16, 0), "Not supported.");
 			builder.AddUnsupportedVersion (new Version (18, 0), "Not supported.");
-			yield return [builder.ToImmutable (), "{ Platform: 'iOS', Supported: '', Unsupported: ['16.0': 'Not supported.', '18.0': 'Not supported.'], Obsoleted: [] }"];
+			yield return [builder.ToImmutable (), "{ Platform: 'iOS', Supported: '0.0', Unsupported: ['16.0': 'Not supported.', '18.0': 'Not supported.'], Obsoleted: [] }"];
 
 			builder.Clear ();
 			builder.AddObsoletedVersion (new Version (16, 0), null, null);
