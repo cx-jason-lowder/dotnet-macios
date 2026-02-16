@@ -9,3 +9,4 @@ SUBDIRS += mtouch
 SUBDIRS+=mlaunch
 
 SUBDIRS += dotnet-linker
+SUBDIRS += spawner
