@@ -607,6 +607,23 @@ COREMEDIA_SOURCES = \
 	CoreMedia/CMMemoryPool.cs \
 	CoreMedia/NSValue.cs \
 
+# CoreMediaIO
+
+COREMEDIAIO_API_SOURCES = \
+	CoreMediaIO/CMIODeviceAvcCommand.cs \
+	CoreMediaIO/CMIODeviceRS422Command.cs \
+	CoreMediaIO/CMIOObjectPropertyAddress.cs \
+	CoreMediaIO/Enums.cs \
+
+COREMEDIAIO_SOURCES = \
+	CoreMediaIO/CMIODeviceAvcCommand.cs \
+	CoreMediaIO/CMIODeviceRS422Command.cs \
+	CoreMediaIO/CMIOInterop.cs \
+	CoreMediaIO/CMIOObject.cs \
+	CoreMediaIO/CMIOObjectPropertyAddress.cs \
+	CoreMediaIO/CMIOSampleBufferExtensions.cs \
+	CoreMediaIO/CMIOStreamClock.cs \
+
 # CoreMidi
 
 COREMIDI_CORE_SOURCES = \
@@ -2021,6 +2038,7 @@ MACOS_FRAMEWORKS =          \
 	CoreHaptics             \
 	CoreImage               \
 	CoreLocation            \
+	CoreMediaIO             \
 	CoreMotion		\
 	CoreServices            \
 	CoreSpotlight           \
@@ -2324,6 +2342,7 @@ MACCATALYST_FRAMEWORKS = \
 	CoreImage \
 	CoreLocation \
 	CoreLocationUI \
+	CoreMediaIO \
 	CoreMotion \
 	CoreNFC \
 	CoreSpotlight \
