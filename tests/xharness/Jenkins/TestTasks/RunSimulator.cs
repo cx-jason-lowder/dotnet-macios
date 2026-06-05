@@ -123,6 +123,29 @@ namespace Xharness.Jenkins.TestTasks {
 				await testTask.Runner!.RunAsync ();
 			}
 			testTask.ExecutionResult = testTask.Runner.Result;
+			testTask.FailureMessage = testTask.Runner.FailureMessage;
+
+			// Retry once on LaunchTimedOut - this is a transient failure typically caused by
+			// high system load or simulator instability (e.g. sqlite3 crashes). Ref #25299.
+			// Skip the retry if AggregatedRunSimulatorTask has already detected consecutive
+			// timeouts (machine-level problem where retrying just doubles the wall-clock time).
+			if (testTask.ExecutionResult == TestExecutingResult.LaunchTimedOut && testTask.Harness.InCI && !testTask.SkipRetryOnTimeout) {
+				mainLog.WriteLine ($"Test launch timed out for {testTask.ProjectFile} on {testTask.Device?.Name} ({testTask.Device?.UDID}). Retrying once...");
+				testTask.Runner = null;
+				// Reset execution result so SelectSimulatorAsync doesn't bail due to Finished flag
+				testTask.ExecutionResult = testTask.ExecutionResult & ~TestExecutingResult.StateMask | TestExecutingResult.Running;
+				using (var resource = await testTask.NotifyBlockingWaitAsync (testTask.AcquireResourceAsync ())) {
+					await SelectSimulatorAsync ();
+					await testTask.Runner!.RunAsync ();
+				}
+				testTask.ExecutionResult = testTask.Runner.Result;
+				testTask.FailureMessage = testTask.Runner.FailureMessage;
+			} else if (testTask.ExecutionResult == TestExecutingResult.LaunchTimedOut && testTask.Harness.InCI && testTask.SkipRetryOnTimeout) {
+				mainLog.WriteLine ($"Test launch timed out for {testTask.ProjectFile} on {testTask.Device?.Name} ({testTask.Device?.UDID}). Skipping retry (consecutive timeouts detected).");
+			}
+
+			if (testTask.ExecutionResult == TestExecutingResult.LaunchTimedOut)
+				mainLog.WriteLine ($"Test launch timed out for {testTask.ProjectFile} on {testTask.Device?.Name} ({testTask.Device?.UDID}). See the 'Launch timeout diagnostics' log for more info. Ref: https://github.com/dotnet/macios/issues/25299");
 
 			testTask.KnownFailure = null;
 			if (errorKnowledgeBase.IsKnownTestIssue (testTask.Runner.MainLog, out var failure)) {

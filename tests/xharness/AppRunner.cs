@@ -439,7 +439,84 @@ namespace Xharness {
 				FailureMessage = "Test app failed to launch.";
 			}
 
+			// Collect diagnostic info when the launch times out to help diagnose the issue
+			if (Result == TestExecutingResult.LaunchTimedOut)
+				await CollectLaunchTimedOutDiagnostics ();
+
 			return testReporter?.Success == true ? 0 : 1;
+		}
+
+		async Task CollectLaunchTimedOutDiagnostics ()
+		{
+			MainLog.WriteLine ("Launch timed out. Collecting diagnostic info...");
+
+			try {
+				var diagnosticLog = Logs.Create ($"launch-timeout-diagnostics-{Harness.Helpers.Timestamp}.log", "Launch timeout diagnostics");
+
+				diagnosticLog.WriteLine ($"Launch timed out for {AppInformation.AppName} ({AppInformation.BundleIdentifier})");
+				diagnosticLog.WriteLine ($"Target: {target}");
+				diagnosticLog.WriteLine ($"Simulator UDID: {simulator?.UDID ?? "N/A"}");
+				diagnosticLog.WriteLine ($"Simulator Name: {simulator?.Name ?? "N/A"}");
+				diagnosticLog.WriteLine ($"Launch timeout: {harness.LaunchTimeout} minutes");
+				diagnosticLog.WriteLine ("");
+
+				// Collect load average (high load is correlated with this issue)
+				diagnosticLog.WriteLine ("=== System Load ===");
+				var uptimeResult = await processManager.ExecuteCommandAsync ("uptime", Array.Empty<string> (), diagnosticLog, TimeSpan.FromSeconds (5));
+				diagnosticLog.WriteLine ($"uptime exit code: {uptimeResult.ExitCode}");
+				diagnosticLog.WriteLine ("");
+
+				// Check for recent crash reports (sqlite3 crashes are correlated with LaunchTimedOut)
+				diagnosticLog.WriteLine ("=== Recent Crash Reports (last 10 minutes) ===");
+				var crashReportsDir = Path.Combine (Environment.GetFolderPath (Environment.SpecialFolder.UserProfile), "Library/Logs/DiagnosticReports");
+				if (Directory.Exists (crashReportsDir)) {
+					var tenMinutesAgo = DateTime.UtcNow.AddMinutes (-10);
+					var recentCrashes = Directory.GetFiles (crashReportsDir, "*.ips")
+						.Where (f => File.GetCreationTimeUtc (f) > tenMinutesAgo)
+						.OrderByDescending (f => File.GetCreationTimeUtc (f))
+						.ToList ();
+					diagnosticLog.WriteLine ($"Found {recentCrashes.Count} recent crash reports:");
+					foreach (var crash in recentCrashes)
+						diagnosticLog.WriteLine ($"  {File.GetCreationTimeUtc (crash):O} {Path.GetFileName (crash)}");
+				} else {
+					diagnosticLog.WriteLine ($"Crash reports directory not found: {crashReportsDir}");
+				}
+				diagnosticLog.WriteLine ("");
+
+				// List booted simulators and their state
+				diagnosticLog.WriteLine ("=== Simulator List ===");
+				var simListResult = await processManager.ExecuteXcodeCommandAsync ("simctl", new [] { "list" }, diagnosticLog, TimeSpan.FromMinutes (1));
+				diagnosticLog.WriteLine ($"simctl list exit code: {simListResult.ExitCode}");
+				diagnosticLog.WriteLine ("");
+
+				// Check if the specific simulator is booted
+				if (simulator?.UDID is not null) {
+					diagnosticLog.WriteLine ($"=== Simulator Status for {simulator.UDID} ===");
+					var statusResult = await processManager.ExecuteXcodeCommandAsync ("simctl", new [] { "bootstatus", simulator.UDID }, diagnosticLog, TimeSpan.FromSeconds (10));
+					diagnosticLog.WriteLine ($"bootstatus exit code: {statusResult.ExitCode}");
+					diagnosticLog.WriteLine ("");
+
+					// List installed apps on the simulator
+					diagnosticLog.WriteLine ($"=== Installed Apps on {simulator.UDID} ===");
+					var listAppsResult = await processManager.ExecuteXcodeCommandAsync ("simctl", new [] { "listapps", simulator.UDID }, diagnosticLog, TimeSpan.FromSeconds (30));
+					diagnosticLog.WriteLine ($"listapps exit code: {listAppsResult.ExitCode}");
+				}
+
+				// Capture a screenshot of the entire screen to help diagnose what's happening
+				diagnosticLog.WriteLine ("=== Screenshot ===");
+				var screenshotPath = Logs.CreateFile ($"launch-timeout-screenshot-{Harness.Helpers.Timestamp}.png", "Launch timeout screenshot");
+				var screenshotResult = await processManager.ExecuteCommandAsync ("screencapture", new [] { "-x", screenshotPath }, diagnosticLog, TimeSpan.FromSeconds (10));
+				if (screenshotResult.ExitCode == 0 && File.Exists (screenshotPath)) {
+					diagnosticLog.WriteLine ($"Screenshot saved to {screenshotPath}");
+					MainLog.WriteLine ($"Launch timeout screenshot saved to {screenshotPath}");
+				} else {
+					diagnosticLog.WriteLine ($"Failed to capture screenshot (exit code: {screenshotResult.ExitCode})");
+				}
+
+				MainLog.WriteLine ($"Launch timeout diagnostics written to {diagnosticLog.FullPath}");
+			} catch (Exception e) {
+				MainLog.WriteLine ($"Failed to collect launch timeout diagnostics: {e.Message}");
+			}
 		}
 
 		static bool IsLaunchFailure (IFileBackedLog log)
