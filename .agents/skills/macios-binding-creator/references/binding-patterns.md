@@ -158,6 +158,23 @@ public enum SomeEnum : long {
 NSString SelectedOption { get; set; }
 ```
 
+### Adding New Members to Existing Enums
+
+When adding a new value to an existing enum, the new member needs its own availability attribute with the version that **member** was introduced — not the enum's introduction version:
+
+```csharp
+[iOS (18, 0)]
+[NoTV, NoMacCatalyst, NoMac]
+public enum PHAssetResourceUploadJobAction : long {
+    Acknowledge = 0,
+    Retry = 1,
+    [iOS (26, 5)]
+    Process = 3,
+}
+```
+
+Check the generated reference bindings (`make -C tests/xtro-sharpie gen-all`) for the correct per-member introduction version.
+
 ## Notification Fields
 
 ```csharp
@@ -332,6 +349,80 @@ public struct MyStruct {
 public static NSString MyConstant { get; }
 ```
 
+### C Callback Handler Binding
+
+When a C API sets a persistent callback handler (e.g., state change handlers, data providers), use the **BlockLiteral trampoline** pattern for Objective-C blocks or **GCHandle** for C function pointer contexts. Follow these patterns from `src/Network/` and `src/CoreFoundation/`.
+
+#### BlockLiteral Trampoline (preferred for ObjC block callbacks)
+
+This is the standard pattern used in Network framework (`NWConnection`, `NWBrowser`, `NWListener`):
+
+```csharp
+[DllImport (Constants.NetworkLibrary)]
+static extern void nw_connection_set_state_changed_handler (
+	IntPtr handle, /* BlockLiteral* */ IntPtr handler);
+
+[UnmanagedCallersOnly]
+static void TrampolineStateChanged (IntPtr block, int state, IntPtr error)
+{
+	var del = BlockLiteral.GetTarget<Action<NWConnectionState, NWError?>> (block);
+	if (del is not null)
+		del (/* marshal args */);
+}
+
+public void SetStateChangedHandler (Action<NWConnectionState, NWError?> handler)
+{
+	if (handler is null) {
+		nw_connection_set_state_changed_handler (GetCheckedHandle (), IntPtr.Zero);
+		return;
+	}
+
+	unsafe {
+		// Must use 'static' lambda or named method for function pointer
+		delegate* unmanaged<IntPtr, int, IntPtr, void> trampoline = &TrampolineStateChanged;
+		using var block = new BlockLiteral (trampoline, handler, typeof (MyClass),
+			nameof (TrampolineStateChanged));
+		nw_connection_set_state_changed_handler (GetCheckedHandle (), (IntPtr) (&block));
+	}
+}
+```
+
+#### GCHandle Context (for C function pointer + void* context)
+
+Used in CoreFoundation (`CFStream.cs`) when the native API takes a function pointer + context:
+
+```csharp
+GCHandle gch;
+
+void EnableEvents ()
+{
+	if (!gch.IsAllocated)
+		gch = GCHandle.Alloc (this);
+
+	var ctx = new CFStreamClientContext {
+		Info = GCHandle.ToIntPtr (gch)
+	};
+	DoSetClient (&NativeCallback, ref ctx);
+}
+
+[UnmanagedCallersOnly]
+static void NativeCallback (IntPtr stream, int eventType, IntPtr info)
+{
+	var instance = GCHandle.FromIntPtr (info).Target as MyClass;
+	instance?.OnCallback (eventType);
+}
+```
+
+#### Key Rules for Callback Handlers
+
+> ❌ **NEVER** access a nullable parameter (e.g., `DispatchQueue? queue`) without null-checking it first. If `handler` is null and `queue` is also null, calling `queue.GetHandle()` throws `NullReferenceException`. Check all nullable parameters before use on every code path.
+
+> ⚠️ **Memory management ordering**: When replacing a stored handler, set the new managed reference **before** freeing the old `GCHandle`. This prevents premature collection if GC runs between the free and the assignment.
+
+> ⚠️ **GC.KeepAlive**: Call `GC.KeepAlive (queue)` or `GC.KeepAlive (handler)` after passing native handles to P/Invokes. This prevents the GC from collecting the managed object while the native call is still using its handle.
+
+Real examples: `src/Network/NWConnection.cs`, `src/Network/NWBrowser.cs`, `src/CoreFoundation/CFStream.cs`, `src/Security/SecTrust.cs`
+
 ### Struct Binding Rules
 
 - **Only use blittable types as backing fields in structs.** `bool` and `char` aren't blittable — use `byte` and `ushort`/`short` instead. This avoids `[MarshalAs]` and cecil test known failures.
@@ -367,6 +458,76 @@ using MyStruct = Foundation.NSObject;
 ```
 
 The type alias lets tvOS compilation succeed. The `[NoTV]` attribute on the API definition interface ensures the type won't appear in the final tvOS assembly.
+
+### Platform-Specific Code Within Shared Files
+
+Use preprocessor directives for platform-conditional code — **not** platform-specific source file lists in `frameworks.sources`:
+
+```csharp
+// macOS-only type or member
+#if MONOMAC
+public class ARCollaborationData : NSObject {
+	// macOS-only implementation
+}
+#endif
+
+// iOS-specific behavior
+#if __IOS__
+	[DllImport (Constants.ARKitLibrary)]
+	static extern void ar_session_run (IntPtr session, IntPtr config);
+#endif
+```
+
+Available preprocessor symbols:
+| Symbol | Platform |
+|--------|----------|
+| `MONOMAC` / `__MACOS__` | macOS |
+| `__IOS__` | iOS |
+| `TVOS` / `__TVOS__` | tvOS |
+| `__MACCATALYST__` | Mac Catalyst |
+
+> ❌ **NEVER** use platform-specific source file entries (e.g., `FRAMEWORKNAME_MACOS_DOTNET_SOURCES`) for conditional compilation. Use `#if` directives instead — they keep the code in shared files and are the established convention across the codebase.
+
+### Frameworks with Mixed API Surfaces (ObjC + C)
+
+Some frameworks have Objective-C APIs on mobile platforms (iOS, tvOS, MacCatalyst) but C APIs on macOS — for example, ARKit has ObjC classes on iOS but C-level session/object APIs on macOS.
+
+**The pattern:**
+
+1. Add the framework to `MACOS_FRAMEWORKS` in `src/frameworks.sources` — this tells the build system to compile it for macOS
+2. Guard the **entire bgen file** (`src/frameworkname.cs`) with `#if !__MACOS__` / `#endif` — the ObjC API definitions have UIKit/AVFoundation dependencies that won't compile on macOS
+3. Put macOS-specific C API bindings in `src/FrameworkName/*.cs` guarded with `#if MONOMAC` or `#if __MACOS__`
+4. Keep everything in one `FRAMEWORKNAME_SOURCES` list — no split source lists needed
+
+```
+# In src/frameworks.sources — single unified list:
+ARKIT_SOURCES =                 \
+	ARKit/ARObject.cs           \
+	ARKit/ARSession.cs          \
+	ARKit/AREnums.cs            \
+```
+
+```csharp
+// src/arkit.cs — entire file guarded for non-macOS
+#if !__MACOS__
+using System;
+using Foundation;
+using UIKit;
+// ... all ObjC API definitions ...
+#endif // !__MACOS__
+```
+
+```csharp
+// src/ARKit/ARSession.cs — macOS C API manual binding
+#if MONOMAC
+[SupportedOSPlatform ("macos26.5")]
+public class ARSession : ARObject {
+	// C API P/Invokes and wrappers
+}
+#endif // MONOMAC
+```
+
+> ❌ **NEVER** create separate source file lists (e.g., `ARKIT_C_API_SOURCES`) and append them with `MACOS_DOTNET_SOURCES += $(ARKIT_C_API_SOURCES)`. This creates a maintenance burden. Add the framework to `MACOS_FRAMEWORKS` and use `#if` guards instead.
 
 ## Struct Array Parameter Binding
 
@@ -509,6 +670,109 @@ Real example: `src/MapKit/MKMultiPoint.cs`
 
 Add the manual file to the framework's `*_SOURCES`. If the file defines types needed by the API definition (like structs), add it to both `*_API_SOURCES` and `*_SOURCES`.
 
+If the file defines types that bgen needs to resolve (e.g., NativeObject subclasses used as marshal types — see "NativeObject Return Types in Protocol Methods" below), add it to `*_CORE_SOURCES`:
+
+```
+# In src/frameworks.sources:
+PRINTCORE_CORE_SOURCES =                    \
+	PrintCore/Defs.cs                       \
+	PrintCore/PrintCore.cs                  \
+```
+
+`*_CORE_SOURCES` files are compiled into bgen's core assembly, making their types available for type resolution during code generation. Use this when bgen reports `BI1078: Do not know how to make a signature for <Type>`.
+
+## NativeObject Return Types in Protocol Methods
+
+When a protocol method returns an opaque C type (e.g., `PMPrintSession`, `PMPageFormat`) that has a managed `NativeObject` wrapper, bgen doesn't know how to marshal it by default. Bgen only handles `NSObject` subclasses, primitives, and `IntPtr` in protocol return positions.
+
+Types like `CGColor`, `CGImage`, and `CMSampleBuffer` work because they're explicitly registered as **marshal types** in bgen. The default `MarshalType` generates `Runtime.GetINativeObject<T>(ptr, owns)` marshaling — exactly what NativeObject wrappers need.
+
+### Recognition
+
+You need this pattern when:
+- A protocol method returns an opaque C type that has a managed `NativeObject` wrapper
+- bgen reports `BI1078: Do not know how to make a signature for <Type>`
+- You've been using `IntPtr` as the return type but a concrete managed type exists
+
+### Step 1: Add to CORE_SOURCES
+
+The type's manual code file must be in `FRAMEWORKNAME_CORE_SOURCES` in `src/frameworks.sources` so bgen's core assembly can resolve it. See the `frameworks.sources` section above.
+
+### Step 2: Add #if !COREBUILD guards
+
+In the manual code file (e.g., `src/PrintCore/PrintCore.cs`), wrap the class **body** in `#if !COREBUILD` but keep the class shell visible. This is the same pattern used in `src/StoreKit/StoreProductParameters.cs`:
+
+```csharp
+#nullable enable
+
+using System;
+using System.Runtime.InteropServices;
+using ObjCRuntime;
+
+namespace PrintCore {
+
+	public class PMPrintSession : PMPrintCoreBase {
+#if !COREBUILD
+		[Preserve (Conditional = true)]
+		internal PMPrintSession (NativeHandle handle, bool owns)
+			: base (handle, owns)
+		{
+		}
+
+		// ... constructors, properties, methods ...
+#endif // !COREBUILD
+	}
+}
+```
+
+The class shell (name, inheritance) is visible to bgen's core assembly for type resolution. The body (constructors, methods) is excluded from core build since bgen only needs the type identity, not the implementation.
+
+> ⚠️ **Use `#if !COREBUILD`, not separate files.** Don't split the type into a shell file and an implementation file. The `#if !COREBUILD` pattern keeps everything in one file and is the established convention (see `src/StoreKit/StoreProductParameters.cs`, `src/CoreGraphics/CGColor.cs`).
+
+### Step 3: Register in TypeCache
+
+Add a property and lookup entry in `src/bgen/Caches/TypeCache.cs`:
+
+```csharp
+// Add property
+public TypeReference PMPrintSession { get; }
+
+// Add in Lookup method
+case "PMPrintSession":
+	PMPrintSession = type;
+	break;
+```
+
+### Step 4: Register in MarshalTypeList
+
+Add the type to `src/bgen/Models/MarshalTypeList.cs`:
+
+```csharp
+Add (types.PMPrintSession);
+```
+
+The default `MarshalType` constructor generates `Runtime.GetINativeObject<T>(ptr, owns)` marshaling, which is correct for all `NativeObject` subclasses.
+
+### Step 5: Use concrete types in API definition
+
+Now replace `IntPtr` return types with the concrete type in the bgen file:
+
+```csharp
+// Before — IntPtr with XML docs suggesting cast
+[Export ("printSession")]
+IntPtr PrintSession { get; }
+
+// After — concrete type, bgen handles marshaling
+[Export ("printSession")]
+PMPrintSession PrintSession { get; }
+```
+
+### Real Example
+
+In the PrintCore framework, `PMPrintSession`, `PMPrintSettings`, `PMPageFormat`, `PMPrinter`, and `PMPaper` were all registered as marshal types so protocol methods in `PDEPanel`, `PDEPlugIn`, and `PDEPlugInCallbackProtocol` could return them directly instead of `IntPtr`.
+
+> ❌ **NEVER leave protocol methods returning IntPtr when a managed NativeObject wrapper exists.** Always check the `src/FrameworkName/` directory for existing wrapper classes before using `IntPtr`. If a wrapper exists, register it as a bgen marshal type using this pattern.
+
 ## Strongly-Typed Dictionaries
 
 ```csharp
@@ -634,13 +898,14 @@ All `[Verify]` attributes must be resolved before submitting a PR.
 - **Null handling**: Always use `[NullAllowed]` where Apple's docs indicate nullability. Default assumption is non-null. However, if a `[DesignatedInitializer]` constructor crashes (segfault) when passed null, **remove `[NullAllowed]`** — the native API genuinely doesn't accept null, and removing it is better than adding introspection test exclusions.
 - **Struct backing fields**: Only use blittable types. `bool` and `char` aren't blittable — use `byte` and `ushort`/`short` instead, with typed property accessors.
 - **Threading**: UI APIs require main thread. Use `[ThreadSafe]` for thread-safe APIs.
-- **Naming**: Follow .NET PascalCase for methods/properties. Remove redundant ObjC prefixes (`NSString name` → `string Name`). Acronyms shouldn't be all uppercase (SIMD → Simd, ID → Id when it means "identifier", URL → Url). Methods should be verbs, properties should be nouns. Don't blindly translate ObjC selector names — use .NET-appropriate verb names (e.g., `BuildMenu` not `MenuWithContents`).
+- **Naming**: Follow .NET PascalCase for methods/properties. Remove redundant ObjC prefixes (`NSString name` → `string Name`). **C# type names preserve the Objective-C class prefix exactly** — `ARSession` stays `ARSession` (not `ArSession`), `AVPlayer` stays `AVPlayer` (not `AvPlayer`), `CGColor` stays `CGColor` (not `CgColor`). When creating new manual types for a framework, match the established prefix (e.g., new ARKit types use `AR*`). The .NET acronym casing rules only apply within property/method names (SIMD → Simd, ID → Id when it means "identifier", URL → Url). Methods should be verbs, properties should be nouns. Don't blindly translate ObjC selector names — use .NET-appropriate verb names (e.g., `BuildMenu` not `MenuWithContents`).
 - **Selectors**: Must match exactly — a single typo causes runtime crashes.
 - **Protocol conformance**: All `[Abstract]` methods in a protocol are required.
 - **nint/nuint**: Use `nint`/`nuint` for Objective-C `NSInteger`/`NSUInteger`.
 - **XAMCORE_5_0**: Only for fixing breaking changes on existing shipped types. Never use for new code. See "XAMCORE_5_0 Pattern for Existing Types" below.
 - **Handle access in manual code**: Use `GetCheckedHandle ()` instead of `Handle` when passing the native handle to P/Invokes in manual bindings. `GetCheckedHandle ()` throws `ObjectDisposedException` if the object has been disposed, preventing hard-to-debug native crashes.
 - **Struct members**: Wrap public methods and properties in `#if !COREBUILD`, but NOT fields (bgen needs struct size). Never use `#pragma warning disable 0169`.
+- **NativeObject class shells**: When a NativeObject type is in `CORE_SOURCES`, wrap the class body in `#if !COREBUILD` but keep the class declaration visible. See "NativeObject Return Types in Protocol Methods" above.
 - **String types**: Use `string` (not `NSString`) for string parameters in methods, properties, and delegates. The binding generator handles marshaling automatically. Only use `NSString` for dictionary keys or strong-typed constants.
 
 ## XAMCORE_5_0 Pattern for Existing Types
@@ -723,19 +988,29 @@ Both styles are required. Omitting availability from P/Invokes or manual propert
 
 ### Determining the Correct Version
 
-Check `tools/common/SdkVersions.cs` for the current SDK versions:
+The availability version represents **when Apple introduced the API**, not the current SDK version. Use these sources in order:
 
-```bash
-grep -E 'public const string (iOS|TVOS|OSX|MacCatalyst) ' tools/common/SdkVersions.cs
-```
+1. **Generated reference bindings** (best source) — after running `make -C tests/xtro-sharpie gen-all`, search for the API in the generated `.cs` files. These include `[Introduced]` attributes extracted from Apple's SDK headers:
+   ```bash
+   grep -r "SomeApiName" tests/xtro-sharpie/api-annotations-dotnet/generated/
+   ```
 
-Or check `Make.versions`:
+2. **Apple SDK headers** — search for `API_AVAILABLE` macros under `$XCODE_DEVELOPER_ROOT`
 
-```bash
-grep '_NUGET_OS_VERSION=' Make.versions
-```
+3. **Current SDK version** (`SdkVersions.cs`) — use only for **brand-new APIs** introduced in the current Xcode release:
+   ```bash
+   grep -E 'public const string (iOS|TVOS|OSX|MacCatalyst) ' tools/common/SdkVersions.cs
+   ```
 
-Use these values for all availability attributes. If the user specifies a different version (e.g., for a beta branch), use that instead.
+If the user specifies a different version (e.g., for a beta branch), use that instead.
+
+### Common Version Mistakes
+
+| Scenario | ❌ Wrong | ✅ Correct |
+|----------|---------|-----------|
+| Framework introduced on a new platform (e.g., MediaSetup → MacCatalyst) | Use current SDK version (26.5) | Research when Apple actually introduced it on that platform (could be 16.0) |
+| New enum member added to existing enum | No per-member attribute, or enum-level version | Per-member attribute with the member's own introduction version |
+| Brand-new API in current Xcode | — | Current SDK version from `SdkVersions.cs` is correct |
 
 ## Monotouch-Test Patterns
 
